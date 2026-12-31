@@ -34,7 +34,7 @@ The TSV files have no header. Each row has three tab-separated fields in this or
 1. Read each TSV with a tab delimiter. This keeps a value such as `16,25` together in one field. Read `emotions.txt` in its original order to decode the IDs.
 2. Trim whitespace from the ends of each comment and check for empty text. All comments had text.
 3. Keep rows with exactly one emotion. The current classifier returns one label per message. Picking the first of several annotations would make an arbitrary choice about the dominant emotion.
-4. Keep the eight labels below. They cover tension, sadness, attempts to repair a conversation and a neutral reference point. We excluded other emotions instead of assigning them to Neutral.
+4. Map eight source labels to six groups. Anger and Annoyance become Frustration. Disappointment joins Sadness. We do this after the single-label check, so a row marked with both Anger and Annoyance still gets skipped. The same mapping applies to every split.
 5. Keep only the trimmed text and readable label. The comment ID lets us trace a row in this guide, but it carries no useful language for the model.
 
 ### Examples from the training file
@@ -43,6 +43,9 @@ Read across each row to see the original fields and the result. For retained row
 
 | Source text | Emotion IDs | Comment ID | Result after preprocessing |
 | --- | --- | --- | --- |
+| This just makes me angry. | `2` | `ee6gib3` | Frustration |
+| Still annoying. | `3` | `edr0ka3` | Frustration |
+| Such a disappointment | `9` | `eegmg3z` | Sadness |
 | Don't worry about it. | `5` | `ee22k2y` | Caring |
 | Didn't notice the date, sorry. | `24` | `ef7u0s1` | Remorse |
 | I miss them being alive | `16,25` | `ee8mzwa` | Dropped. Both Grief and Sadness were marked. |
@@ -57,20 +60,18 @@ Read across each row to see the original fields and the result. For retained row
 | Test | 5,427 | 837 | 2,144 | **2,446** |
 | Total | 54,263 | 8,817 | 21,383 | **24,063** |
 
-Each retained row has one of these labels.
+Grouping keeps all 19,229 eligible training comments.
 
-| Source ID | Label | Training examples |
-| ---: | --- | ---: |
-| 2 | Anger | 1,025 |
-| 3 | Annoyance | 1,451 |
-| 5 | Caring | 649 |
-| 9 | Disappointment | 709 |
-| 10 | Disapproval | 1,402 |
-| 24 | Remorse | 353 |
-| 25 | Sadness | 817 |
-| 27 | Neutral | 12,823 |
+| Source IDs | Original labels | Model output | Training examples |
+| --- | --- | --- | ---: |
+| 2, 3 | Anger or Annoyance | Frustration | 2,476 |
+| 9, 25 | Disappointment or Sadness | Sadness | 1,526 |
+| 5 | Caring | Caring | 649 |
+| 10 | Disapproval | Disapproval | 1,402 |
+| 24 | Remorse | Remorse | 353 |
+| 27 | Neutral | Neutral | 12,823 |
 
-**Trade-off.** This simplifies training but excludes mixed emotions and many positive responses. At prediction time, even a message expressing gratitude will be assigned one of the eight available labels. The timeline should present it as an estimate.
+**Trade-off.** The model can recognize frustration without deciding whether someone sounds angry or mildly annoyed. It loses that distinction and still assigns one of six labels to mixed emotions or unrepresented reactions such as gratitude.
 
 ## TweetEval Offensive
 
@@ -115,20 +116,40 @@ The trade-off is important. A dismissive response may contain no offensive langu
 
 ## Validation and test results
 
-For both classifiers, the application fits a separate `TfidfVectorizer()` and `LogisticRegression(max_iter=1000)` on the training split. The vocabulary comes from training texts only. The original settings use single words, default class weights and scikit-learn's standard `predict()` decision. We did not tune a threshold or resample the data.
+Each classifier learns its own TF-IDF vocabulary from training messages. It uses short character sequences within word boundaries (`char_wb`), so “sorry” and “sorryyyy” share features like “sor” and “orr”. We keep patterns seen in at least three training messages (`min_df=3`) and reduce the weight of repetitions (`sublinear_tf=True`).
 
-| Dataset and split | Rows | Accuracy | Macro F1 |
-| --- | ---: | ---: | ---: |
-| GoEmotions validation | 2,388 | 70.3% | 0.357 |
-| GoEmotions test | 2,446 | 69.9% | 0.366 |
-| TweetEval validation | 1,324 | 75.4% | 0.671 |
-| TweetEval test | 860 | 79.2% | 0.662 |
+We compared 16 combinations per model on validation data. We tried character lengths of 2–5 and 3–5, minimum document counts of 2 and 3, and logistic regression `C` values of 1, 2, 4 and 8. We selected the highest validation accuracy among settings that matched or improved the word baseline's macro F1. Both models selected `C=4`, which applies weaker regularization than the default of 1. Application startup uses these fixed settings and allows up to 1,000 iterations when fitting logistic regression.
 
-Macro F1 gives equal importance to each label. On the GoEmotions test split the classifier identified 1,563 of 1,606 Neutral comments but only 3 of 88 Disappointment comments. The high Neutral count makes the overall accuracy look more encouraging than the results for individual emotions.
+| Validation split | Selected lengths | Word baseline accuracy | Selected accuracy | Baseline macro F1 | Selected macro F1 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| GoEmotions (2,388) | 2–5 | 71.98% | 73.45% | 0.433 | 0.518 |
+| TweetEval (1,324) | 3–5 | 75.38% | 77.04% | 0.671 | 0.723 |
 
-**Offensive language.** On TweetEval's test split, 74 of 87 flags matched the annotations (85.1% precision). The classifier caught 74 of 240 offensive posts (30.8% recall). The 166 missed posts show why the assistant must read the messages even when the tool reports Not offensive.
+### Test results
 
-**Comparison on the original task.** We also tried both training datasets against the same UCC validation split using the original model settings. We treated Offensive as a warning and compared it to UCC's broader Unhealthy label. The UCC-trained classifier flagged 6 comments and matched 4. TweetEval training flagged 221 and matched 41 (18.6% precision, 12.2% recall). It caught more of the 336 Unhealthy comments but also flagged more comments UCC rated Healthy. The 85.1% figure only describes offensive language on TweetEval. We have no measured accuracy on private chat transcripts.
+We chose the settings on validation data before evaluating the saved classifiers with `python evaluate_models.py`. For a fair comparison, we trained the word-based baseline with the same rows and labels, including the same six emotion groups. It uses the default `TfidfVectorizer()` and `LogisticRegression(max_iter=1000)`.
+
+| Test split | Baseline accuracy | Updated accuracy | Baseline macro F1 | Updated macro F1 |
+| --- | ---: | ---: | ---: | ---: |
+| GoEmotions (2,446) | 72.12% | 73.30% | 0.464 | 0.517 |
+| TweetEval (860) | 79.19% | 80.00% | 0.662 | 0.708 |
+
+**Emotion.** Neutral accounts for 1,606 of the 2,446 test comments. The model correctly identified 1,507 of them. It also labeled 179 of 325 Frustration comments and 134 of 195 Disapproval comments as Neutral. This helps explain why the overall accuracy looks stronger than the results for individual emotions.
+
+**Offensive language.** The updated model caught 103 of 240 offensive posts, up from 74. Recall rose from 30.8% to 42.9%. False alarms rose from 13 to 35, so precision fell from 85.1% to 74.6%. The model still missed 137 offensive posts. Review the surrounding messages even when the tool reports Not offensive.
+
+These scores measure performance on public posts. We have no measured accuracy on private chat transcripts.
+
+### Reproducing the test results
+
+After installing the project dependencies, run the following commands from the repository root.
+
+```shell
+python download_datasets.py
+python evaluate_models.py
+```
+
+The downloader verifies the ten source files. The evaluation script loads the current model pairs or trains them if needed, then prints one report per classifier. In each report, `support` is the number of test messages with that human label. The `accuracy` row gives the overall score. The F1 column in the `macro avg` row gives each label equal weight. For offensive-language detection, the recall in the `Offensive` row shows what fraction of annotated offensive posts the model caught.
 
 **Repeated text.** The published splits contain some identical messages. After preprocessing, six distinct GoEmotions texts and five distinct TweetEval texts appeared in both their respective training and test splits. We kept the splits as released.
 

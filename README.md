@@ -6,10 +6,14 @@ Start with [installation](#installation) and [dataset setup](#dataset-setup). Th
 
 ## Architecture
 
-The pipeline has two layers.
+The timeline tool runs two independent classifiers on each nonempty message. Each classifier uses TF-IDF to represent short character sequences within words and logistic regression to predict one label.
 
-1. **Classification layer** — GoEmotions supplies eight labels including Anger, Caring and Neutral. TweetEval supplies Offensive and Not offensive labels. Both classifiers use the original `TfidfVectorizer()` and `LogisticRegression(max_iter=1000)` settings.
-2. **Agent layer** — CrewAI checks the surrounding messages for evidence of escalation or a possible underlying disagreement and drafts response options.
+| Classifier | Training data | Timeline output |
+| --- | --- | --- |
+| Emotion | 19,229 GoEmotions comments | Caring, Disapproval, Frustration, Neutral, Remorse or Sadness |
+| Offensive language | 11,916 TweetEval posts | Offensive or Not offensive |
+
+Frustration covers anger and annoyance. Sadness covers sadness and disappointment. The Emotional Analyst reads each prediction alongside the surrounding messages and cites wording that suggests escalation. The remaining agents use that analysis to develop response options.
 
 ```text
 Conversation transcript
@@ -45,6 +49,7 @@ AI-Conflict-Resolution-Assistant/
 ├── tools.py             # CrewAI tool wrapping the ML predictors
 ├── ml_models.py         # Dataset loaders, model training, caching and predictions
 ├── download_datasets.py # Downloads or verifies the ten data files
+├── evaluate_models.py   # Prints accuracy and per-class metrics on test data
 ├── datasets/            # Local GoEmotions and TweetEval splits, ignored by Git
 ├── tests/               # Loader, cache and timeline tests
 ├── requirements.txt     # Python dependencies
@@ -85,12 +90,11 @@ Run these commands from the repository root after installation.
 ```bash
 python download_datasets.py          # Download or verify the data
 python ml_models.py                  # Train both models or load the saved pair for each
-python -m unittest discover -s tests -v
 ```
 
 The downloader verifies each file against its SHA-256 checksum. Training uses only the training splits and `emotions.txt`. The app saves each classifier and its vocabulary in `models/`. It can then run the classifiers offline.
 
-To retrain one model, move its pair of files out of `models/` and run `python ml_models.py`. The filenames start with `goemotions_8_v2` or `tweeteval_offensive_v1`.
+To retrain one model, move its pair of files out of `models/` and run `python ml_models.py`. The filenames start with `goemotions_6_v1` or `tweeteval_offensive_v2`.
 
 ### Try the classifiers locally
 
@@ -103,6 +107,26 @@ message = "I'm sorry, I made a mistake."
 print(predict_emotion(message))   # Remorse
 print(predict_conflict(message))  # Not offensive
 ```
+
+### Run tests and evaluate the models
+
+From the repository root, run both commands in the activated virtual environment.
+
+```shell
+python -m unittest discover -s tests -v
+python evaluate_models.py
+```
+
+The test suite checks dataset parsing, label grouping, model caching and timeline output. The evaluation script measures accuracy, precision, recall and F1 on each published test split. It reuses each model's training vocabulary and trains any missing model pair on its training split. Both commands run locally.
+
+| Model | Test messages | Accuracy | Macro F1 |
+| --- | ---: | ---: | ---: |
+| Emotion (six groups) | 2,446 | 73.30% | 0.517 |
+| Offensive language | 860 | 80.00% | 0.708 |
+
+The [dataset guide](docs/datasets.md#validation-and-test-results) compares these results with the word-based models using the same labels.
+
+Accuracy is the fraction of messages labeled correctly. Macro F1 averages the F1 scores of individual labels equally, so it gives rare emotions such as Remorse the same weight as Neutral.
 
 ## Configuration
 
@@ -146,7 +170,7 @@ Then run `python main.py` again.
 Example output from the local timeline tool
 
 ```text
-[User] said 'You're an idiot.' -> Emotion: Annoyance | Communication: Offensive
+[User] said 'You're an idiot.' -> Emotion: Frustration | Communication: Offensive
 [Other] said 'I'm sorry, I made a mistake.' -> Emotion: Remorse | Communication: Not offensive
 ```
 
@@ -162,7 +186,7 @@ The De-escalation Coach returns four sections.
 
 ## Limitations
 
-- The models learn from public posts. The emotion model often predicts Neutral. On TweetEval the second model found 74 of 240 offensive test posts. A message labeled Not offensive can still be dismissive or indicate a serious conflict.
+- The models learn from public posts. The emotion model often predicts Neutral. On TweetEval the second model found 103 of 240 offensive test posts. A message labeled Not offensive can still be dismissive or indicate a serious conflict.
 - This is **not** a substitute for professional mediation, counseling, or legal advice.
 - Always apply human judgment before sending AI-suggested messages.
 

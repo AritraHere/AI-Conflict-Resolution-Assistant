@@ -6,9 +6,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
-
 import ml_models as ml
 
 
@@ -17,15 +14,20 @@ class DatasetTests(unittest.TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        (self.root / "emotions.txt").write_text("anger\njoy\nneutral\n", encoding="utf-8")
+        (self.root / "emotions.txt").write_text(
+            "anger\njoy\nneutral\nannoyance\ndisappointment\nsadness\n", encoding="utf-8"
+        )
 
     def test_emotions_keep_only_selected_single_labels(self):
         path = self.root / "sample.tsv"
         path.write_text(
-            "  angry  \t0\ta\nmixed\t0,2\tb\nhappy\t1\tc\n  \t0\td\nok\t2\te\n",
+            "  angry  \t0\ta\nmixed\t0,3\tb\nhappy\t1\tc\n  \t0\td\nok\t2\te\n"
+            "annoyed\t3\tf\nlet down\t4\tg\nsad\t5\th\n",
             encoding="utf-8",
         )
-        self.assertEqual(ml.load_emotion_data(path), (["angry", "ok"], ["Anger", "Neutral"]))
+        texts, labels = ml.load_emotion_data(path)
+        self.assertEqual(texts, ["angry", "ok", "annoyed", "let down", "sad"])
+        self.assertEqual(labels, ["Frustration", "Neutral", "Frustration", "Sadness", "Sadness"])
 
     def test_offensive_labels_stay_aligned_after_removing_placeholders(self):
         path = self.root / "sample_text.txt"
@@ -65,40 +67,43 @@ class DatasetTests(unittest.TestCase):
         with patch.object(ml, "MODEL_DIR", self.root):
             with self.assertRaisesRegex(ValueError, "expected training labels"):
                 loader = Mock(return_value=(["hi"], ["A"]))
-                ml._load_or_train_model("sample", loader, {"A", "B"})
+                ml._load_or_train_model("sample", loader, {"A", "B"}, ngram_range=(2, 5))
             self.assertFalse(list(self.root.glob("*.pkl")))
 
     def test_versioned_cache_reuses_complete_pairs_only(self):
-        loader = Mock(return_value=(["yes", "yes", "no", "no"], ["A", "A", "B", "B"]))
+        loader = Mock(return_value=(["yes"] * 3 + ["no"] * 3, ["A"] * 3 + ["B"] * 3))
         for part in ("classifier", "vectorizer"):
-            (self.root / f"emotion_{part}.pkl").write_bytes(b"legacy")
+            (self.root / f"sample_v1_{part}.pkl").write_bytes(b"old version")
 
         def predict():
-            vectorizer, classifier = ml._load_or_train_model("sample", loader, {"A", "B"})
+            vectorizer, classifier = ml._load_or_train_model(
+                "sample_v2", loader, {"A", "B"}, ngram_range=(2, 5)
+            )
             return ml.predict_emotion("yes", vectorizer, classifier)
 
         with patch.object(ml, "MODEL_DIR", self.root):
             self.assertEqual(predict(), "A")  # First run trains the model.
             self.assertEqual(predict(), "A")  # Second run uses the saved pair.
             loader.assert_called_once()
-            (self.root / "sample_classifier.pkl").unlink()
+            (self.root / "sample_v2_classifier.pkl").unlink()
             self.assertEqual(predict(), "A")
             self.assertEqual(loader.call_count, 2)
 
 
 class IntegrationTests(unittest.TestCase):
-    def test_both_models_keep_original_settings(self):
+    def test_both_models_recognize_shared_word_fragments(self):
         for vectorizer, classifier in [
             (ml._emotion_vectorizer, ml._emotion_clf),
             (ml._conflict_vectorizer, ml._conflict_clf),
         ]:
-            self.assertEqual(vectorizer.get_params(), TfidfVectorizer().get_params())
-            self.assertEqual(classifier.get_params(), LogisticRegression(max_iter=1000).get_params())
+            features = vectorizer.transform(["sorry", "sorryyyy"])
+            self.assertGreater(features[0].multiply(features[1]).nnz, 0)
+            self.assertEqual(features.shape[1], classifier.n_features_in_)
 
     def test_training_splits_and_models(self):
         emotion_counts = {
-            "Anger": 1025, "Annoyance": 1451, "Caring": 649, "Disappointment": 709,
-            "Disapproval": 1402, "Neutral": 12823, "Remorse": 353, "Sadness": 817,
+            "Frustration": 2476, "Caring": 649, "Disapproval": 1402,
+            "Neutral": 12823, "Remorse": 353, "Sadness": 1526,
         }
         for loader, classifier, counts in [
             (ml.load_emotion_data, ml._emotion_clf, emotion_counts),

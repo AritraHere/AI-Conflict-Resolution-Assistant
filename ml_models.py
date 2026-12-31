@@ -11,10 +11,18 @@ ROOT = Path(__file__).resolve().parent
 MODEL_DIR = ROOT / "models"
 GOEMOTIONS = ROOT / "datasets" / "goemotions"
 OFFENSIVE = ROOT / "datasets" / "offensive"
-EMOTIONS = {
-    "Anger", "Annoyance", "Caring", "Disappointment",
-    "Disapproval", "Neutral", "Remorse", "Sadness",
+# Map the eight selected GoEmotions labels to six predictions.
+EMOTION_GROUPS = {
+    "Anger": "Frustration",
+    "Annoyance": "Frustration",
+    "Disappointment": "Sadness",
+    "Sadness": "Sadness",
+    "Caring": "Caring",
+    "Disapproval": "Disapproval",
+    "Neutral": "Neutral",
+    "Remorse": "Remorse",
 }
+EMOTIONS = set(EMOTION_GROUPS.values())
 COMMUNICATION = {"0": "Not offensive", "1": "Offensive"}
 
 
@@ -34,7 +42,7 @@ def _read_lines(path: Path) -> list[str]:
 
 
 def load_emotion_data(path: Path = GOEMOTIONS / "train.tsv"):
-    """Keep single-label comments in our eight GoEmotions categories."""
+    """Use the same six emotion groups for training, validation and testing."""
     path = Path(path)
     # IDs start at zero and follow the order of the names in emotions.txt.
     names = _read_lines(path.parent / "emotions.txt")
@@ -59,9 +67,9 @@ def load_emotion_data(path: Path = GOEMOTIONS / "train.tsv"):
             if not text or len(emotion_ids) != 1:
                 continue
             label = emotion_by_id[emotion_ids[0]]
-            if label in EMOTIONS:
+            if label in EMOTION_GROUPS:
                 texts.append(text)
-                labels.append(label)
+                labels.append(EMOTION_GROUPS[label])
     return texts, labels
 
 
@@ -91,7 +99,7 @@ def load_conflict_data(path: Path = OFFENSIVE / "train_text.txt"):
     return texts, labels
 
 
-def _load_or_train_model(prefix, load_data, expected_labels):
+def _load_or_train_model(prefix, load_data, expected_labels, ngram_range):
     """Load both saved files, or train a new pair using the given data loader."""
     vectorizer_path = MODEL_DIR / f"{prefix}_vectorizer.pkl"
     classifier_path = MODEL_DIR / f"{prefix}_classifier.pkl"
@@ -108,10 +116,15 @@ def _load_or_train_model(prefix, load_data, expected_labels):
             f"{prefix}: expected training labels {sorted(expected_labels)}, got {sorted(set(labels))}"
         )
 
-    # Learn the vocabulary from the training texts, then learn to predict labels.
-    vectorizer = TfidfVectorizer()
+    # Shared character patterns help match variations such as "sorry" and "sorryyyy".
+    vectorizer = TfidfVectorizer(
+        analyzer="char_wb",
+        ngram_range=ngram_range,
+        min_df=3,
+        sublinear_tf=True,
+    )
     features = vectorizer.fit_transform(texts)
-    classifier = LogisticRegression(max_iter=1000)
+    classifier = LogisticRegression(C=4, max_iter=1000)
     classifier.fit(features, labels)
 
     MODEL_DIR.mkdir(exist_ok=True)
@@ -124,10 +137,10 @@ def _load_or_train_model(prefix, load_data, expected_labels):
 
 # Each classifier needs the same vocabulary it used during training.
 _emotion_vectorizer, _emotion_clf = _load_or_train_model(
-    "goemotions_8_v2", load_emotion_data, EMOTIONS
+    "goemotions_6_v1", load_emotion_data, EMOTIONS, ngram_range=(2, 5)
 )
 _conflict_vectorizer, _conflict_clf = _load_or_train_model(
-    "tweeteval_offensive_v1", load_conflict_data, set(COMMUNICATION.values())
+    "tweeteval_offensive_v2", load_conflict_data, set(COMMUNICATION.values()), ngram_range=(3, 5)
 )
 
 
