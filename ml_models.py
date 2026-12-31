@@ -1,98 +1,143 @@
-import os
+"""Train and cache the two classifiers used by the emotional timeline."""
+
+import csv
 import pickle
-from typing import List, Tuple, Callable
+from pathlib import Path
 
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 
-# directory where model artefacts will be stored
-MODEL_DIR = os.path.join(os.path.dirname(__file__), "models")
+ROOT = Path(__file__).resolve().parent
+MODEL_DIR = ROOT / "models"
+GOEMOTIONS = ROOT / "datasets" / "goemotions"
+OFFENSIVE = ROOT / "datasets" / "offensive"
+EMOTIONS = {
+    "Anger", "Annoyance", "Caring", "Disappointment",
+    "Disapproval", "Neutral", "Remorse", "Sadness",
+}
+COMMUNICATION = {"0": "Not offensive", "1": "Offensive"}
 
-# synthetic data generation
-# These functions generate dummy data so the models have something to train on right out of the box
-def generate_synthetic_emotions() -> Tuple[List[str], List[str]]:
-    """Return a small synthetic dataset mapping sentences to emotion labels."""
-    samples = [
-        #A list of tuples, where each tuple contains a text string and its corresponding label
-        ("I am so frustrated with this delay", "Frustrated"),
-        ("Why are you always like this?", "Accusatory"),
-        ("I guess that makes sense", "Neutral"),
-        ("I'm sorry you're upset", "Empathetic"),
-        ("This is unacceptable", "Frustrated"),
-        ("You never listen to me", "Accusatory"),
-        ("It's fine, don't worry about it", "Neutral"),
-        ("I understand how that could hurt", "Empathetic"),
-        ("I'm furious right now", "Frustrated"),
-        ("Please stop blaming me", "Defensive"),
-    ]
-    texts, labels = zip(*samples)#unzip the list of tuples
-    #It separates the data into two distinct lists: one list containing only the texts, and one list containing only the labels.
 
-    return list(texts), list(labels)
+def _open_data(path: Path):
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Missing {path}. Run 'python download_datasets.py' from the project "
+            "directory. See README.md under Dataset setup."
+        )
+    return path.open(encoding="utf-8-sig", newline="")
 
-def generate_synthetic_conflicts() -> Tuple[List[str], List[str]]:
-    """Return a synthetic dataset for conflict "type" classification."""
-    samples = [
-        ("You changed the plan without telling me", "Boundary violation"),
-        ("I expected the report yesterday", "Expectation mismatch"),
-        ("You always do this last minute", "Boundary violation"),
-        ("We had different assumptions", "Expectation mismatch"),
-        ("Don't talk to me like that", "Respect issue"),
-        ("You broke your promise", "Trust issue"),
-        ("This isn't what I agreed to", "Expectation mismatch"),
-        ("Stop touching my things", "Boundary violation"),
-    ]
-    texts, labels = zip(*samples)
-    return list(texts), list(labels)
 
-# model training / persistence (Dont Repeat Yourelf DRY Refactor)
+def _read_lines(path: Path) -> list[str]:
+    """Keep blank lines so a message and its label stay on the same line."""
+    with _open_data(path) as file:
+        return [line.strip() for line in file]
 
-def _load_or_train_model(
-    #Instead of writing separate training code for emotions and conflicts
-    #It takes a name, model_prefix , and one of your data generator functions
-    model_prefix: str, data_generator: Callable[[], Tuple[List[str], List[str]]]
-) -> Tuple[TfidfVectorizer, LogisticRegression]:
-    """Generic helper to load models from disk, or train and save them if missing."""
-    os.makedirs(MODEL_DIR, exist_ok=True)
-    #os.makedirs ensures the models/ folder exists. exist_ok=True prevents it from crashing if the folder is already there.
-    
-    vec_path = os.path.join(MODEL_DIR, f"{model_prefix}_vectorizer.pkl")
-    clf_path = os.path.join(MODEL_DIR, f"{model_prefix}_classifier.pkl")
-    # vec_path & clf_path defines the exact filenames where the vectorizer and classifier will be saved (e.g., emotion_vectorizer.pkl)
 
-    # If both artifacts exist, load and return them
-    if os.path.exists(vec_path) and os.path.exists(clf_path):
-        with open(vec_path, "rb") as f_vec, open(clf_path, "rb") as f_clf: #rb = read binary mode
-            return pickle.load(f_vec), pickle.load(f_clf)
+def load_emotion_data(path: Path = GOEMOTIONS / "train.tsv"):
+    """Keep single-label comments in our eight GoEmotions categories."""
+    path = Path(path)
+    # IDs start at zero and follow the order of the names in emotions.txt.
+    names = _read_lines(path.parent / "emotions.txt")
+    emotion_by_id = {str(i): name.capitalize() for i, name in enumerate(names)}
 
-    # Otherwise, generate data and train
-    X, y = data_generator() # If the models don't exist, it runs your generator to get texts (X) and labels (y).
-    vectorizer = TfidfVectorizer() 
-    clf = LogisticRegression(max_iter=1000)
-    
-    clf.fit(vectorizer.fit_transform(X), y)
+    texts = []
+    labels = []
+    with _open_data(path) as source:
+        reader = csv.reader(source, delimiter="\t", strict=True)
+        for row in reader:
+            if len(row) != 3:
+                raise ValueError(f"{path}:{reader.line_num}: expected three TSV fields")
 
-    # Save the newly trained artifacts
-    with open(vec_path, "wb") as f_vec, open(clf_path, "wb") as f_clf:
-        pickle.dump(vectorizer, f_vec)
-        pickle.dump(clf, f_clf)
-        
-    return vectorizer, clf
+            text, raw_ids, _comment_id = row
+            emotion_ids = raw_ids.split(",")
+            for emotion_id in emotion_ids:
+                if emotion_id not in emotion_by_id:
+                    raise ValueError(f"{path}:{reader.line_num}: unknown emotion ID {emotion_id!r}")
 
-# inference helpers
+            # The classifier predicts one emotion, so skip mixed labels like "2,5".
+            text = text.strip()
+            if not text or len(emotion_ids) != 1:
+                continue
+            label = emotion_by_id[emotion_ids[0]]
+            if label in EMOTIONS:
+                texts.append(text)
+                labels.append(label)
+    return texts, labels
 
-def _predict_label(text: str, vectorizer: TfidfVectorizer, clf: LogisticRegression) -> str:
-    """Generic helper for prediction."""
-    return clf.predict(vectorizer.transform([text]))[0]
 
-def predict_emotion(text: str, vectorizer: TfidfVectorizer, clf: LogisticRegression) -> str:
-    """Return the predicted emotion label for a single line of text."""
-    return _predict_label(text, vectorizer, clf)
+def load_conflict_data(path: Path = OFFENSIVE / "train_text.txt"):
+    """Pair each TweetEval message with the rating on the same line."""
+    path = Path(path)
+    split = path.name.removesuffix("_text.txt")
+    labels_path = path.parent / f"{split}_labels.txt"
+    messages = _read_lines(path)
+    ratings = _read_lines(labels_path)
+    if len(messages) != len(ratings):
+        line = min(len(messages), len(ratings)) + 1
+        raise ValueError(f"{path}:{line}: line count differs from {labels_path}")
 
-def predict_conflict(text: str, vectorizer: TfidfVectorizer, clf: LogisticRegression) -> str:
-    """Return the predicted conflict type label for a single line of text."""
-    return _predict_label(text, vectorizer, clf)
+    texts = []
+    labels = []
+    for index, message in enumerate(messages):
+        rating = ratings[index]
+        if rating not in COMMUNICATION:
+            raise ValueError(f"{labels_path}:{index + 1}: invalid label {rating!r}")
 
-# ensure models are available when the module is imported
-_emotion_vectorizer, _emotion_clf = _load_or_train_model("emotion", generate_synthetic_emotions)
-_conflict_vectorizer, _conflict_clf = _load_or_train_model("conflict", generate_synthetic_conflicts)
+        # TweetEval replaces usernames and links with these two placeholders.
+        words = [word for word in message.split() if word not in ("@user", "URL")]
+        if words:
+            texts.append(" ".join(words))
+            labels.append(COMMUNICATION[rating])
+    return texts, labels
+
+
+def _load_or_train_model(prefix, load_data, expected_labels):
+    """Load both saved files, or train a new pair using the given data loader."""
+    vectorizer_path = MODEL_DIR / f"{prefix}_vectorizer.pkl"
+    classifier_path = MODEL_DIR / f"{prefix}_classifier.pkl"
+    if vectorizer_path.is_file() and classifier_path.is_file():
+        with vectorizer_path.open("rb") as file:
+            vectorizer = pickle.load(file)
+        with classifier_path.open("rb") as file:
+            classifier = pickle.load(file)
+        return vectorizer, classifier
+
+    texts, labels = load_data()
+    if set(labels) != expected_labels:
+        raise ValueError(
+            f"{prefix}: expected training labels {sorted(expected_labels)}, got {sorted(set(labels))}"
+        )
+
+    # Learn the vocabulary from the training texts, then learn to predict labels.
+    vectorizer = TfidfVectorizer()
+    features = vectorizer.fit_transform(texts)
+    classifier = LogisticRegression(max_iter=1000)
+    classifier.fit(features, labels)
+
+    MODEL_DIR.mkdir(exist_ok=True)
+    with vectorizer_path.open("wb") as file:
+        pickle.dump(vectorizer, file)
+    with classifier_path.open("wb") as file:
+        pickle.dump(classifier, file)
+    return vectorizer, classifier
+
+
+# Each classifier needs the same vocabulary it used during training.
+_emotion_vectorizer, _emotion_clf = _load_or_train_model(
+    "goemotions_8_v2", load_emotion_data, EMOTIONS
+)
+_conflict_vectorizer, _conflict_clf = _load_or_train_model(
+    "tweeteval_offensive_v1", load_conflict_data, set(COMMUNICATION.values())
+)
+
+
+def predict_emotion(text: str, vectorizer=_emotion_vectorizer, clf=_emotion_clf) -> str:
+    """Estimate the emotion expressed in one message."""
+    features = vectorizer.transform([text])
+    return str(clf.predict(features)[0])
+
+
+def predict_conflict(text: str, vectorizer=_conflict_vectorizer, clf=_conflict_clf) -> str:
+    """Flag potentially offensive wording in one message."""
+    features = vectorizer.transform([text])
+    return str(clf.predict(features)[0])
