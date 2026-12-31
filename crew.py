@@ -3,21 +3,19 @@ from dotenv import load_dotenv
 from crewai import Agent, Task, Crew, Process, LLM
 from tools import analyze_emotional_timeline
 
-# Load environment variables from the .env file
 load_dotenv()
 
 API_KEY = os.getenv("GROQ_API_KEY")
 
 if API_KEY is None:
     print("Warning: No GROQ_API_KEY found in environment. Please set one in .env")
-    
-# Initialixing LLM
+
 llm = LLM(
     model="groq/openai/gpt-oss-20b",
     api_key=API_KEY
 )
 
-# Agent Definitions
+# Agents
 emotional_analyst = Agent(
     role="Emotional Analyst",
     backstory="A careful analyst who reads emotional cues from text.",
@@ -43,12 +41,16 @@ de_escalation_coach = Agent(
     verbose=True
 )
 
-#Task Definitions
+# Tasks
 emotion_task = Task(
     description=(
         "Analyze the following conversation using the 'Analyze Emotional Timeline' tool: \n\n"
         "'{conversation}'\n\n"
-        "Output a brief summary of who said what and flag specific messages where emotions escalated."
+        "Treat the emotion and communication labels as uncertain estimates. "
+        "Offensive or Not offensive describes wording only. A respectful message can still express a disagreement. "
+        "Read adjacent messages and quote specific wording before identifying escalation or suggesting "
+        "an underlying issue such as a missed expectation, trust, respect or boundaries. "
+        "Avoid inferring intent or blame from a label. Say when the evidence is unclear or there is no escalation."
     ),
     expected_output="An emotional timeline summary and a list of specific escalation points.",
     agent=emotional_analyst
@@ -65,7 +67,9 @@ perspective_task = Task(
 
 synthesis_task = Task(
     description=(
-        "Review all previous analysis. Produce a final report containing EXACTLY the following sections:\n"
+        "Review all previous analysis. Keep uncertain interpretations tentative and avoid treating "
+        "a classifier label alone as evidence of escalation. "
+        "Produce a final report containing EXACTLY the following sections:\n"
         "1. Emotional Summary\n"
         "2. Escalation Points\n"
         "3. Suggested Responses (Option 1: De-escalation, Option 2: Boundary-respecting, Option 3: Empathy-forward)\n"
@@ -73,13 +77,12 @@ synthesis_task = Task(
     ),
     expected_output="A highly structured final report with exactly 3 distinct response options and the ethical disclaimer.",
     agent=de_escalation_coach,
-    context=[emotion_task, perspective_task] # Forces the coach to wait for and read the previous outputs
+    context=[emotion_task, perspective_task]
 )
 
-#Crew Orchestration Export
+
 def create_crew() -> Crew:
     return Crew(
-        #agents=[emotional_analyst, perspective_balancer, boundary_guardian, de_escalation_coach],
         agents=[emotional_analyst, perspective_balancer, de_escalation_coach],
         tasks=[emotion_task, perspective_task, synthesis_task],
         process=Process.sequential,

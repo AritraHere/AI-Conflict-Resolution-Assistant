@@ -15,6 +15,9 @@ __pycache__/
 # Trained ML artifacts (recreated on first run)
 models/
 
+# Local training and evaluation data (python download_datasets.py)
+datasets/
+
 # OS / editor
 .DS_Store
 Thumbs.db
